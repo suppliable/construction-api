@@ -1,6 +1,7 @@
 const { getSettings, updateSettings } = require('../services/firestoreService');
 const remoteConfig = require('../services/remoteConfigService');
-const { computeWarehouseStatus, resolveClosedUntil, resolveForceOpenUntil } = require('../utils/warehouseStatus');
+const { computeWarehouseStatus, resolveClosedUntil, resolveForceOpenUntil, clientPlatform } = require('../utils/warehouseStatus');
+const logger = require('../utils/logger');
 const { notifyWarehouseTransition, notifyPendingOrders } = require('../services/slackService');
 const { findOrders } = require('../repositories/orderRepository');
 
@@ -33,7 +34,13 @@ const updateCodThreshold = async (req, res) => {
 const getWarehouseStatus = async (req, res) => {
   try {
     const settings = await getSettings(req.traceContext);
-    res.json({ success: true, data: await computeWarehouseStatus(settings) });
+    const platform = clientPlatform(req);
+    const data = await computeWarehouseStatus(settings, new Date(), null, platform);
+    // Deliberately noisy: this line is the standing reminder that a platform is
+    // still being let past the schedule. It should stop appearing the day iOS
+    // goes live and `schedule_exempt_platforms` is cleared.
+    if (data.scheduleExempt) (req.log || logger).info({ platform }, 'warehouse.schedule_exempt');
+    res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, error: 'SERVER_ERROR', message: err.message });
   }

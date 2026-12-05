@@ -10,7 +10,12 @@ jest.mock('../firebaseAdmin', () => ({
   database: jest.fn(),
 }));
 
-const { computeWarehouseStatus, resolveClosedUntil, resolveForceOpenUntil } = require('../warehouseStatus');
+jest.mock('../../services/remoteConfigService', () => ({ getString: jest.fn() }));
+
+const remoteConfig = require('../../services/remoteConfigService');
+const {
+  computeWarehouseStatus, resolveClosedUntil, resolveForceOpenUntil, clientPlatform,
+} = require('../warehouseStatus');
 const { parseSchedule, FALLBACK_SCHEDULE } = require('../storeSchedule');
 
 // Mon 10:00 IST — inside business hours, so the schedule alone would be open.
@@ -286,5 +291,90 @@ describe('resolveForceOpenUntil', () => {
 
   test('returns empty when no expiry provided (indefinite force-open)', () => {
     expect(resolveForceOpenUntil({}, now)).toEqual({});
+  });
+});
+
+
+// App Review runs on US Pacific hours, which land at 10:30pm-7:30am IST: a
+// reviewer never sees the store open by chance, so the app is rejected for a
+// feature that is only out of hours. A platform listed in Remote Config is let
+// past the SCHEDULE — and nothing else.
+describe('platform exemption from the schedule', () => {
+  const exempt = (csv = 'ios') => remoteConfig.getString.mockResolvedValue(csv);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    remoteConfig.getString.mockResolvedValue('');
+  });
+
+  describe('clientPlatform', () => {
+    test.each([
+      ['ios', 'ios'], ['iOS', 'ios'], ['  IOS  ', 'ios'], ['android', 'android'],
+    ])('%s normalises to %s', (sent, want) => {
+      expect(clientPlatform({ headers: { 'x-client-platform': sent } })).toBe(want);
+    });
+
+    test.each([
+      ['no header', { headers: {} }],
+      ['no headers at all', {}],
+      ['no request', undefined],
+    ])('%s gives an empty platform', (_name, req) => {
+      expect(clientPlatform(req)).toBe('');
+    });
+  });
+
+  test.each([
+    ['before opening', BEFORE_OPEN],
+    ['after closing', AFTER_CLOSE],
+    ['all day Sunday', SUNDAY],
+  ])('an exempt platform is open %s', async (_when, now) => {
+    exempt();
+    const res = await computeWarehouseStatus({}, now, SCHEDULE, 'ios');
+    expect(res).toMatchObject({ isOpen: true, scheduleExempt: true });
+  });
+
+  test('a manual close still beats it — the kill-switch is absolute', async () => {
+    exempt();
+    const res = await computeWarehouseStatus({ warehouseOpen: false }, AFTER_CLOSE, SCHEDULE, 'ios');
+    expect(res.isOpen).toBe(false);
+    expect(res.closedReason).toBe('manual');
+    expect(res.scheduleExempt).toBeUndefined();
+  });
+
+  test('a manual close beats it during business hours too', async () => {
+    exempt();
+    const res = await computeWarehouseStatus({ warehouseOpen: false }, DURING_HOURS, SCHEDULE, 'ios');
+    expect(res.isOpen).toBe(false);
+  });
+
+  test('inside hours it changes nothing, and is not reported', async () => {
+    exempt();
+    const res = await computeWarehouseStatus({}, DURING_HOURS, SCHEDULE, 'ios');
+    expect(res).toEqual({ isOpen: true, closedMessage: '' });
+  });
+
+  test.each([
+    ['a platform not on the list', 'android', 'ios'],
+    ['a misspelling', 'IOSS', 'ios'],
+    ['an empty key — the default', 'ios', ''],
+  ])('%s stays on the schedule', async (_name, platform, csv) => {
+    remoteConfig.getString.mockResolvedValue(csv);
+    const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, platform);
+    expect(res.isOpen).toBe(false);
+    expect(res.closedReason).toBe('schedule');
+  });
+
+  test('the list tolerates spacing and case', async () => {
+    exempt(' IOS , Android ');
+    await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+      .resolves.toMatchObject({ isOpen: true });
+    await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'android'))
+      .resolves.toMatchObject({ isOpen: true });
+  });
+
+  test('a caller with no platform never even reads the config', async () => {
+    const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE);
+    expect(res.isOpen).toBe(false);
+    expect(remoteConfig.getString).not.toHaveBeenCalled();
   });
 });

@@ -32,11 +32,14 @@ jest.mock('../../utils/warehouseStatus', () => ({
   computeWarehouseStatus: jest.fn(),
   resolveClosedUntil: jest.fn(),
   resolveForceOpenUntil: jest.fn(),
+  clientPlatform: jest.fn(() => ''),
 }));
 
 const { findOrders } = require('../../repositories/orderRepository');
 const { notifyPendingOrders } = require('../../services/slackService');
-const { pendingOrdersTick } = require('../configController');
+const { getSettings } = require('../../services/firestoreService');
+const { computeWarehouseStatus, clientPlatform } = require('../../utils/warehouseStatus');
+const { pendingOrdersTick, getWarehouseStatus } = require('../configController');
 
 function mockReq() {
   return { traceContext: null };
@@ -96,5 +99,46 @@ describe('pendingOrdersTick', () => {
 
     expect(res.statusCode).toBe(500);
     expect(res.body.success).toBe(false);
+  });
+});
+
+
+// The platform exemption reaches the gate through the request header, so the
+// endpoint has to pass it on — a util that works in isolation is no use if the
+// controller never hands it the header.
+describe('getWarehouseStatus — platform exemption', () => {
+  const reqWith = (headers = {}) => ({
+    traceContext: null, headers, log: { info: jest.fn() },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getSettings.mockResolvedValue({});
+    clientPlatform.mockReturnValue('');
+    computeWarehouseStatus.mockResolvedValue({ isOpen: true, closedMessage: '' });
+  });
+
+  test('passes the caller platform through to the gate', async () => {
+    clientPlatform.mockReturnValue('ios');
+    await getWarehouseStatus(reqWith({ 'x-client-platform': 'ios' }), mockRes());
+    expect(computeWarehouseStatus).toHaveBeenCalledWith({}, expect.any(Date), null, 'ios');
+  });
+
+  test('an applied exemption is logged, so leaving it on is visible', async () => {
+    clientPlatform.mockReturnValue('ios');
+    computeWarehouseStatus.mockResolvedValue({ isOpen: true, scheduleExempt: true });
+    const req = reqWith({ 'x-client-platform': 'ios' });
+
+    const res = mockRes();
+    await getWarehouseStatus(req, res);
+
+    expect(req.log.info).toHaveBeenCalledWith({ platform: 'ios' }, 'warehouse.schedule_exempt');
+    expect(res.body).toEqual({ success: true, data: { isOpen: true, scheduleExempt: true } });
+  });
+
+  test('an ordinary open store logs nothing', async () => {
+    const req = reqWith();
+    await getWarehouseStatus(req, mockRes());
+    expect(req.log.info).not.toHaveBeenCalled();
   });
 });
