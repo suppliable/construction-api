@@ -42,6 +42,49 @@ function isForceOpen(settings, now) {
   return now.getTime() < untilMs;
 }
 
+// A platform may be exempted from the SCHEDULE — never from a manual close.
+//
+// Why this exists: App Review runs largely on US Pacific hours, which fall at
+// 10:30pm–7:30am IST — precisely when the store is shut. A reviewer therefore
+// never sees a working storefront by chance, and the app gets rejected for a
+// feature that is merely out of hours. Listing "ios" lets that build past the
+// schedule while Android and web stay on real business hours.
+//
+// It is a LIST, not an `ios` flag, so the default is "nobody exempt": a
+// missing, unknown or misspelled platform can never be mistaken for an exempt
+// one. It lives in Remote Config rather than in code so it can be switched off
+// the day iOS goes live — no deploy, no app update, no App Store round trip.
+//
+// It deliberately cannot bypass a manual close: warehouseOpen:false is the
+// emergency kill-switch, and no client may punch through it.
+//
+// The header is spoofable, which is accepted. This is a business rule, not a
+// security boundary — the worst a forged header buys is an order placed out of
+// hours, which lands in Review for staff to accept like any other.
+const PLATFORM_HEADER = 'x-client-platform';
+
+/** The calling client's platform, normalised. '' when the header is absent. */
+function clientPlatform(req) {
+  return String(req?.headers?.[PLATFORM_HEADER] || '').trim().toLowerCase();
+}
+
+/**
+ * Whether this platform is exempt from the schedule, per the Remote Config key
+ * `schedule_exempt_platforms` (CSV, e.g. "ios").
+ *
+ * Short-circuits when there is no platform, so every web and admin caller —
+ * and every existing caller that passes none — costs no Remote Config read.
+ */
+async function isScheduleExempt(platform) {
+  if (!platform) return false;
+  const raw = await remoteConfig.getString('schedule_exempt_platforms', '');
+  return String(raw)
+    .split(',')
+    .map(entry => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(platform);
+}
+
 /**
  * Combine the IST schedule with the admin overrides. The store is open when
  * (the schedule says so, OR an admin force-open is in effect) AND no manual
@@ -59,19 +102,27 @@ function isForceOpen(settings, now) {
  * @param {Object} settings   Firestore settings doc (warehouseOpen, warehouseClosedUntil, warehouseForceOpen, warehouseForceOpenUntil, ...).
  * @param {Date} [now]        Injectable clock for testing.
  * @param {Object} [schedule] Injectable parsed schedule; loaded from RC when omitted.
+ * @param {string} [platform] Calling client's platform, from clientPlatform(req).
  */
-async function computeWarehouseStatus(settings, now = new Date(), schedule = null) {
+async function computeWarehouseStatus(settings, now = new Date(), schedule = null, platform = '') {
   const resolved = schedule || await loadSchedule();
   const manualClosed = isManuallyClosed(settings, now);
   const status = getScheduleStatus(now, resolved);
   const forceOpen = isForceOpen(settings, now);
-  // A manual close overrides both the schedule and a force-open — it's
-  // always the final word, regardless of what else is configured.
-  const isOpen = (status.open || forceOpen) && !manualClosed;
+  const scheduleExempt = await isScheduleExempt(platform);
+  // A manual close overrides the schedule, a force-open and a platform
+  // exemption alike — it's always the final word, regardless of what else is
+  // configured.
+  const isOpen = (status.open || forceOpen || scheduleExempt) && !manualClosed;
 
   const data = { isOpen, closedMessage: '' };
   if (isOpen && forceOpen && !status.open) {
     data.forcedOpen = true;
+  }
+  // Reported only when the exemption is what actually opened the store, so the
+  // iOS team can confirm it is working and we can see when it stops mattering.
+  if (isOpen && scheduleExempt && !status.open) {
+    data.scheduleExempt = true;
   }
   if (!isOpen) {
     // Exposes *why* the store is closed (admin kill-switch vs. schedule) so
@@ -142,6 +193,8 @@ function resolveForceOpenUntil(body, now) {
 
 module.exports = {
   computeWarehouseStatus,
+  clientPlatform,
+  isScheduleExempt,
   resolveClosedUntil,
   resolveForceOpenUntil,
   isManuallyClosed,
