@@ -297,14 +297,27 @@ describe('resolveForceOpenUntil', () => {
 
 // App Review runs on US Pacific hours, which land at 10:30pm-7:30am IST: a
 // reviewer never sees the store open by chance, so the app is rejected for a
-// feature that is only out of hours. A platform listed in Remote Config is let
-// past the SCHEDULE — and nothing else.
-describe('platform exemption from the schedule', () => {
-  const exempt = (csv = 'ios') => remoteConfig.getString.mockResolvedValue(csv);
+// feature that is only out of hours. Two Remote Config keys answer that, and
+// the difference between them is the whole point of these tests:
+//
+//   store_open_platforms      open regardless of the schedule OR the flag
+//   schedule_exempt_platforms past the schedule only; the flag still closes
+describe('platform overrides', () => {
+  // Per-key mock: the override reads three keys, so one blanket return value
+  // would quietly make store_open_until mean whatever the platform list says.
+  const rc = (values = {}) => {
+    remoteConfig.getString.mockImplementation(async (key, fallback) =>
+      (key in values ? values[key] : fallback));
+  };
+  const openFor = (platforms, until) => rc({
+    store_open_platforms: platforms,
+    ...(until === undefined ? {} : { store_open_until: until }),
+  });
+  const exempt = (csv = 'ios') => rc({ schedule_exempt_platforms: csv });
 
   beforeEach(() => {
     jest.clearAllMocks();
-    remoteConfig.getString.mockResolvedValue('');
+    rc();
   });
 
   describe('clientPlatform', () => {
@@ -323,58 +336,175 @@ describe('platform exemption from the schedule', () => {
     });
   });
 
-  test.each([
-    ['before opening', BEFORE_OPEN],
-    ['after closing', AFTER_CLOSE],
-    ['all day Sunday', SUNDAY],
-  ])('an exempt platform is open %s', async (_when, now) => {
-    exempt();
-    const res = await computeWarehouseStatus({}, now, SCHEDULE, 'ios');
-    expect(res).toMatchObject({ isOpen: true, scheduleExempt: true });
+  // store_open_platforms: the store is open for this platform, full stop.
+  describe('store_open_platforms', () => {
+    test.each([
+      ['before opening', BEFORE_OPEN],
+      ['after closing', AFTER_CLOSE],
+      ['all day Sunday', SUNDAY],
+    ])('a listed platform is open %s', async (_when, now) => {
+      openFor('ios');
+      const res = await computeWarehouseStatus({}, now, SCHEDULE, 'ios');
+      expect(res).toMatchObject({ isOpen: true, platformOpen: true });
+      expect(res.closedReason).toBeUndefined();
+    });
+
+    // The reason this key exists: prod closes via the manual flag, not the
+    // schedule, so a schedule-only exemption never engaged.
+    test.each([
+      ['an indefinite manual close', { warehouseOpen: false }],
+      ['a timed manual close', { warehouseOpen: false, warehouseClosedUntil: '2026-06-30T00:00:00Z' }],
+    ])('%s does not close a listed platform', async (_name, settings) => {
+      openFor('ios');
+      const res = await computeWarehouseStatus(settings, AFTER_CLOSE, SCHEDULE, 'ios');
+      expect(res).toMatchObject({ isOpen: true, platformOpen: true });
+    });
+
+    test('a manual close still closes every other platform', async () => {
+      openFor('ios');
+      const res = await computeWarehouseStatus({ warehouseOpen: false }, DURING_HOURS, SCHEDULE, 'android');
+      expect(res.isOpen).toBe(false);
+      expect(res.closedReason).toBe('manual');
+    });
+
+    test('inside hours it changes nothing, and is not reported', async () => {
+      openFor('ios');
+      const res = await computeWarehouseStatus({}, DURING_HOURS, SCHEDULE, 'ios');
+      expect(res).toEqual({ isOpen: true, closedMessage: '' });
+    });
+
+    test.each([
+      ['a platform not on the list', 'android', 'ios'],
+      ['a misspelling', 'IOSS', 'ios'],
+      ['an empty key — the default', 'ios', ''],
+    ])('%s stays on the schedule', async (_name, platform, csv) => {
+      openFor(csv);
+      const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, platform);
+      expect(res.isOpen).toBe(false);
+      expect(res.closedReason).toBe('schedule');
+    });
+
+    test('the list tolerates spacing and case', async () => {
+      openFor(' IOS , Android ');
+      for (const platform of ['ios', 'android']) {
+        await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, platform))
+          .resolves.toMatchObject({ isOpen: true, platformOpen: true });
+      }
+    });
+
+    test('a caller with no platform never even reads the config', async () => {
+      const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE);
+      expect(res.isOpen).toBe(false);
+      expect(remoteConfig.getString).not.toHaveBeenCalled();
+    });
   });
 
-  test('a manual close still beats it — the kill-switch is absolute', async () => {
-    exempt();
-    const res = await computeWarehouseStatus({ warehouseOpen: false }, AFTER_CLOSE, SCHEDULE, 'ios');
-    expect(res.isOpen).toBe(false);
-    expect(res.closedReason).toBe('manual');
-    expect(res.scheduleExempt).toBeUndefined();
+  // store_open_until is the safety property: the override cannot outlive the
+  // review even if everyone forgets about it.
+  describe('store_open_until', () => {
+    test('a future date keeps the override live', async () => {
+      openFor('ios', '2026-12-31');
+      await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: true, platformOpen: true });
+    });
+
+    test('a past date retires it, with no deploy', async () => {
+      openFor('ios', '2026-06-28');
+      const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios');
+      expect(res.isOpen).toBe(false);
+      expect(res.closedReason).toBe('schedule');
+    });
+
+    // A bare date must cover the whole of that IST day, or an override set to
+    // "until the 29th" would die at 5:30am on the 29th (midnight UTC).
+    test('a bare date covers the end of that IST day', async () => {
+      openFor('ios', '2026-06-29');
+      await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: true, platformOpen: true });
+      // ...and not the next IST morning.
+      await expect(computeWarehouseStatus({}, new Date('2026-06-30T01:30:00Z'), SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: false });
+    });
+
+    test('a full timestamp is honoured as given', async () => {
+      openFor('ios', '2026-06-29T20:00:00+05:30');  // 20:00 IST, after the 21:00 test clock
+      await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: false });
+    });
+
+    test('no expiry set means it runs until the list is cleared', async () => {
+      openFor('ios', '');
+      await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: true, platformOpen: true });
+    });
+
+    // Fails CLOSED: this override widens access, so a typo must not silently
+    // hold the store open forever.
+    test.each(['not a date', '31-12-2026', '2026-13-45'])('%s is treated as expired', async (value) => {
+      openFor('ios', value);
+      await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
+        .resolves.toMatchObject({ isOpen: false });
+    });
+
+    test('the expiry does not touch anyone else', async () => {
+      openFor('ios', '2026-06-28');
+      await expect(computeWarehouseStatus({}, DURING_HOURS, SCHEDULE, 'android'))
+        .resolves.toEqual({ isOpen: true, closedMessage: '' });
+    });
   });
 
-  test('a manual close beats it during business hours too', async () => {
-    exempt();
-    const res = await computeWarehouseStatus({ warehouseOpen: false }, DURING_HOURS, SCHEDULE, 'ios');
-    expect(res.isOpen).toBe(false);
-  });
+  // The old key stays wired up so switching keys needs no coordinated release:
+  // there is no window in which iOS breaks mid-review.
+  describe('schedule_exempt_platforms (legacy)', () => {
+    test.each([
+      ['before opening', BEFORE_OPEN],
+      ['after closing', AFTER_CLOSE],
+      ['all day Sunday', SUNDAY],
+    ])('an exempt platform is open %s', async (_when, now) => {
+      exempt();
+      const res = await computeWarehouseStatus({}, now, SCHEDULE, 'ios');
+      expect(res).toMatchObject({ isOpen: true, scheduleExempt: true });
+      expect(res.platformOpen).toBeUndefined();
+    });
 
-  test('inside hours it changes nothing, and is not reported', async () => {
-    exempt();
-    const res = await computeWarehouseStatus({}, DURING_HOURS, SCHEDULE, 'ios');
-    expect(res).toEqual({ isOpen: true, closedMessage: '' });
-  });
+    test('a manual close still beats it — that is why the new key exists', async () => {
+      exempt();
+      const res = await computeWarehouseStatus({ warehouseOpen: false }, AFTER_CLOSE, SCHEDULE, 'ios');
+      expect(res.isOpen).toBe(false);
+      expect(res.closedReason).toBe('manual');
+      expect(res.scheduleExempt).toBeUndefined();
+    });
 
-  test.each([
-    ['a platform not on the list', 'android', 'ios'],
-    ['a misspelling', 'IOSS', 'ios'],
-    ['an empty key — the default', 'ios', ''],
-  ])('%s stays on the schedule', async (_name, platform, csv) => {
-    remoteConfig.getString.mockResolvedValue(csv);
-    const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, platform);
-    expect(res.isOpen).toBe(false);
-    expect(res.closedReason).toBe('schedule');
-  });
+    test('a manual close beats it during business hours too', async () => {
+      exempt();
+      const res = await computeWarehouseStatus({ warehouseOpen: false }, DURING_HOURS, SCHEDULE, 'ios');
+      expect(res.isOpen).toBe(false);
+    });
 
-  test('the list tolerates spacing and case', async () => {
-    exempt(' IOS , Android ');
-    await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios'))
-      .resolves.toMatchObject({ isOpen: true });
-    await expect(computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'android'))
-      .resolves.toMatchObject({ isOpen: true });
-  });
+    test('inside hours it changes nothing, and is not reported', async () => {
+      exempt();
+      const res = await computeWarehouseStatus({}, DURING_HOURS, SCHEDULE, 'ios');
+      expect(res).toEqual({ isOpen: true, closedMessage: '' });
+    });
 
-  test('a caller with no platform never even reads the config', async () => {
-    const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE);
-    expect(res.isOpen).toBe(false);
-    expect(remoteConfig.getString).not.toHaveBeenCalled();
+    // Both keys set: the stronger one wins, and only one marker is reported.
+    test('the new key wins when both list the platform', async () => {
+      rc({ store_open_platforms: 'ios', schedule_exempt_platforms: 'ios' });
+      const res = await computeWarehouseStatus({ warehouseOpen: false }, AFTER_CLOSE, SCHEDULE, 'ios');
+      expect(res).toMatchObject({ isOpen: true, platformOpen: true });
+      expect(res.scheduleExempt).toBeUndefined();
+    });
+
+    // An expired new key must fall back to the old one rather than to nothing,
+    // so a stale expiry cannot be worse than not having set the key at all.
+    test('an expired new key falls back to the legacy exemption', async () => {
+      rc({
+        store_open_platforms: 'ios',
+        store_open_until: '2026-06-28',
+        schedule_exempt_platforms: 'ios',
+      });
+      const res = await computeWarehouseStatus({}, AFTER_CLOSE, SCHEDULE, 'ios');
+      expect(res).toMatchObject({ isOpen: true, scheduleExempt: true });
+    });
   });
 });

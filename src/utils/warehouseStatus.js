@@ -42,21 +42,19 @@ function isForceOpen(settings, now) {
   return now.getTime() < untilMs;
 }
 
-// A platform may be exempted from the SCHEDULE — never from a manual close.
+// A platform can be given its own open/closed answer, from Remote Config.
 //
 // Why this exists: App Review runs largely on US Pacific hours, which fall at
-// 10:30pm–7:30am IST — precisely when the store is shut. A reviewer therefore
+// 10:30pm-7:30am IST — precisely when the store is shut. A reviewer therefore
 // never sees a working storefront by chance, and the app gets rejected for a
-// feature that is merely out of hours. Listing "ios" lets that build past the
-// schedule while Android and web stay on real business hours.
+// feature that is merely out of hours.
 //
-// It is a LIST, not an `ios` flag, so the default is "nobody exempt": a
-// missing, unknown or misspelled platform can never be mistaken for an exempt
+// It is a LIST, not an `ios` flag, so the default is "nobody overridden": a
+// missing, unknown or misspelled platform can never be mistaken for a listed
 // one. It lives in Remote Config rather than in code so it can be switched off
 // the day iOS goes live — no deploy, no app update, no App Store round trip.
-//
-// It deliberately cannot bypass a manual close: warehouseOpen:false is the
-// emergency kill-switch, and no client may punch through it.
+// Turning it off is removing the platform from the list; that is also the
+// emergency stop, since for a listed platform the kill-switch does not apply.
 //
 // The header is spoofable, which is accepted. This is a business rule, not a
 // security boundary — the worst a forged header buys is an order placed out of
@@ -68,21 +66,63 @@ function clientPlatform(req) {
   return String(req?.headers?.[PLATFORM_HEADER] || '').trim().toLowerCase();
 }
 
-/**
- * Whether this platform is exempt from the schedule, per the Remote Config key
- * `schedule_exempt_platforms` (CSV, e.g. "ios").
- *
- * Short-circuits when there is no platform, so every web and admin caller —
- * and every existing caller that passes none — costs no Remote Config read.
- */
-async function isScheduleExempt(platform) {
-  if (!platform) return false;
-  const raw = await remoteConfig.getString('schedule_exempt_platforms', '');
-  return String(raw)
+/** Split a Remote Config CSV into normalised entries. */
+function csvList(raw) {
+  return String(raw || '')
     .split(',')
     .map(entry => entry.trim().toLowerCase())
-    .filter(Boolean)
-    .includes(platform);
+    .filter(Boolean);
+}
+
+/**
+ * Whether a platform override has passed its expiry date.
+ *
+ * `store_open_until` is what stops an override outliving the reason for it.
+ * Clearing the platform list is a thing someone has to remember; an expiry is
+ * not. A bare YYYY-MM-DD means "through the END of that day, IST" — the plain
+ * reading of "until 31 Dec", and it avoids an override dying at 5:30am on the
+ * day it was meant to cover. A full timestamp is honoured as given.
+ *
+ * Unparseable counts as EXPIRED. This override widens access, so it fails
+ * closed — the opposite direction from the schedule, which fails back to real
+ * business hours.
+ */
+function overrideExpired(raw, now) {
+  const value = String(raw || '').trim();
+  if (!value) return false;                       // no expiry set: runs until cleared
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T23:59:59.999+05:30` : value;
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return true;
+  return now.getTime() > ms;
+}
+
+/**
+ * What this platform's override is, from Remote Config. null when it has none.
+ *
+ *   'open'      `store_open_platforms` — the store reads as open for this
+ *               platform whatever the schedule or the manual flag say. This is
+ *               the one that makes a platform genuinely independent.
+ *   'schedule'  `schedule_exempt_platforms` — the older, narrower key: past the
+ *               schedule, but a manual close still closes. Kept so switching
+ *               keys needs no coordination with a release; remove it once
+ *               `store_open_platforms` is set.
+ *
+ * Short-circuits without a platform, so web, admin and every existing caller
+ * cost no Remote Config read. The three reads below come from one cached
+ * template, so they are map lookups rather than three round trips.
+ */
+async function platformOverride(platform, now) {
+  if (!platform) return null;
+  const [openPlatforms, openUntil, exemptPlatforms] = await Promise.all([
+    remoteConfig.getString('store_open_platforms', ''),
+    remoteConfig.getString('store_open_until', ''),
+    remoteConfig.getString('schedule_exempt_platforms', ''),
+  ]);
+  if (csvList(openPlatforms).includes(platform) && !overrideExpired(openUntil, now)) {
+    return 'open';
+  }
+  if (csvList(exemptPlatforms).includes(platform)) return 'schedule';
+  return null;
 }
 
 /**
@@ -90,7 +130,8 @@ async function isScheduleExempt(platform) {
  * (the schedule says so, OR an admin force-open is in effect) AND no manual
  * close is in effect. A manual close always wins over both the schedule and a
  * force-open, so the store can still be shut for maintenance or an emergency
- * no matter what else is configured.
+ * no matter what else is configured — EXCEPT for a platform listed in
+ * `store_open_platforms`, which is open regardless. See platformOverride.
  *
  * force-open is a deliberate policy bypass — it lets the store accept orders
  * outside its configured hours, which normally means no one is staffed to
@@ -109,19 +150,28 @@ async function computeWarehouseStatus(settings, now = new Date(), schedule = nul
   const manualClosed = isManuallyClosed(settings, now);
   const status = getScheduleStatus(now, resolved);
   const forceOpen = isForceOpen(settings, now);
-  const scheduleExempt = await isScheduleExempt(platform);
-  // A manual close overrides the schedule, a force-open and a platform
-  // exemption alike — it's always the final word, regardless of what else is
-  // configured.
-  const isOpen = (status.open || forceOpen || scheduleExempt) && !manualClosed;
+  const override = await platformOverride(platform, now);
+  const platformOpen = override === 'open';
+  const scheduleExempt = override === 'schedule';
+
+  // A manual close is the final word for everyone EXCEPT a platform held open
+  // by `store_open_platforms` — that platform is deliberately independent of
+  // both the schedule and the flag, which is the whole point of it. Stopping
+  // such a platform means taking it off the list, not hitting the kill-switch.
+  const normallyOpen = (status.open || forceOpen || scheduleExempt) && !manualClosed;
+  const isOpen = platformOpen || normallyOpen;
 
   const data = { isOpen, closedMessage: '' };
   if (isOpen && forceOpen && !status.open) {
     data.forcedOpen = true;
   }
-  // Reported only when the exemption is what actually opened the store, so the
-  // iOS team can confirm it is working and we can see when it stops mattering.
-  if (isOpen && scheduleExempt && !status.open) {
+  // Each marker is reported only when the override is what actually opened the
+  // store, so it confirms the config is live rather than echoing the header
+  // back, and it stops appearing once the override stops mattering.
+  if (platformOpen && !normallyOpen) {
+    data.platformOpen = true;
+  }
+  if (scheduleExempt && isOpen && !status.open) {
     data.scheduleExempt = true;
   }
   if (!isOpen) {
@@ -194,7 +244,8 @@ function resolveForceOpenUntil(body, now) {
 module.exports = {
   computeWarehouseStatus,
   clientPlatform,
-  isScheduleExempt,
+  platformOverride,
+  overrideExpired,
   resolveClosedUntil,
   resolveForceOpenUntil,
   isManuallyClosed,

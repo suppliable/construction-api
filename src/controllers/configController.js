@@ -39,7 +39,11 @@ const getWarehouseStatus = async (req, res) => {
     // Deliberately noisy: this line is the standing reminder that a platform is
     // still being let past the schedule. It should stop appearing the day iOS
     // goes live and `schedule_exempt_platforms` is cleared.
-    if (data.scheduleExempt) (req.log || logger).info({ platform }, 'warehouse.schedule_exempt');
+    if (data.platformOpen || data.scheduleExempt) {
+      (req.log || logger).info(
+        { platform, override: data.platformOpen ? 'store_open' : 'schedule_exempt' },
+        'warehouse.platform_override');
+    }
     res.json({ success: true, data });
   } catch (err) {
     res.status(500).json({ success: false, error: 'SERVER_ERROR', message: err.message });
