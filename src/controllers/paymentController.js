@@ -6,6 +6,7 @@ const { getOrderById, updateOrder, getCustomer } = require('../services/firestor
 const { confirmOnlinePayment, recordFailedPaymentAttempt, proceedAsPendingPayment, markOnlinePaymentCancelled, buildCartData } = require('../services/orderService');
 const { saveCheckoutSession, getCheckoutSession } = require('../repositories/checkoutSessionRepository');
 const { toOrderDTO } = require('../models/orderDTO');
+const { clientPlatform } = require('../utils/warehouseStatus');
 const { ValidationError, NotFoundError, UnauthorizedError, AppError } = require('../utils/errors');
 const { invalidateOrder } = require('../cache/invalidate');
 
@@ -362,7 +363,8 @@ async function checkout(req, res) {
     const userId = req.user.uid;
 
     // Step 1: validate cart, stock, and compute totals — no Firestore write yet
-    const cartData = await buildCartData(userId, addressId, req.traceContext);
+    const cartData = await buildCartData(userId, addressId, req.traceContext,
+      { platform: clientPlatform(req) });
 
     // Step 2: resolve customer info
     let customerPhone = bodyPhone || req.user.phone || '';

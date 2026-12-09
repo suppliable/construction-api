@@ -3,6 +3,7 @@ const { getOrdersByUser, getOrderById, getAddressById } = require('../services/f
 const { getAccessToken } = require('../services/zohoService');
 const { toOrderDTO } = require('../models/orderDTO');
 const { createOrder: createOrderService, cancelPendingOrder } = require('../services/orderService');
+const { clientPlatform } = require('../utils/warehouseStatus');
 const { withRetry, DEFAULT_TIMEOUT_MS } = require('../utils/httpClient');
 
 const { DEFAULT_USER_ORDER_LIMIT } = require('../constants');
@@ -14,7 +15,10 @@ function parsePositiveInt(value, fallback) {
 
 const createOrder = async (req, res) => {
   try {
-    const order = await createOrderService(req.body, req.traceContext, req.log);
+    // platform last: it is read from the header, so a request body can never
+    // set it.
+    const order = await createOrderService(
+      { ...req.body, platform: clientPlatform(req) }, req.traceContext, req.log);
 
     if (order.paymentType === 'ONLINE') {
       // Return the full order DTO + payment flags so the client can both render

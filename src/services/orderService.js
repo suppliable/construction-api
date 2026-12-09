@@ -7,6 +7,7 @@ const remoteConfig = require('./remoteConfigService');
 const { getCart, saveCart } = require('../data/cart');
 const { getProductById } = require('./productService');
 const { ValidationError, NotFoundError, StockError } = require('../utils/errors');
+const { platformOverride } = require('../utils/warehouseStatus');
 const { invalidateOrder } = require('../cache/invalidate');
 const { isFreeDeliveryEligible } = require('./deliveryService');
 const { postNewOrder, updateOrderPaymentStatus, notifyPaymentFailed, cardStateFromRaw } = require('./slackService');
@@ -24,10 +25,20 @@ function mirrorLiveOrder(order) {
 // Shared cart validation and order-building. Returns computed totals + line
 // items without writing anything to Firestore. Used by both createOrder (COD)
 // and buildAndSaveOnlineOrder (new checkout flow).
-async function _buildCartData(userId, addressId, traceContext) {
+//
+// `platform` comes from the X-Client-Platform header. It matters only for a
+// platform listed in `store_open_platforms`: without it that platform would be
+// shown an open store and then refused at checkout, which is worse than being
+// told it is closed. See utils/warehouseStatus.
+async function _buildCartData(userId, addressId, traceContext, { platform = '' } = {}) {
   const settings = await getSettings(traceContext);
   if (settings.warehouseOpen === false) {
-    throw new StockError(settings.warehouseClosedMessage || 'We are currently closed.', [], true);
+    // Only reached while the store is manually closed, and platformOverride
+    // short-circuits without a platform — so ordinary clients pay nothing.
+    const override = await platformOverride(platform, new Date());
+    if (override !== 'open') {
+      throw new StockError(settings.warehouseClosedMessage || 'We are currently closed.', [], true);
+    }
   }
 
   const cart = await getCart(userId);
@@ -152,7 +163,7 @@ async function buildAndSaveOnlineOrder({ orderId, userId, addressId, cartData, p
   return order;
 }
 
-async function createOrder({ userId, addressId, paymentType }, traceContext, _log) {
+async function createOrder({ userId, addressId, paymentType, platform = '' }, traceContext, _log) {
   if (!userId) throw new ValidationError('userId is required', 'MISSING_PARAM');
   if (!addressId) throw new ValidationError('addressId is required', 'MISSING_PARAM');
   if (!paymentType || !['COD', 'ONLINE'].includes(paymentType)) {
@@ -160,7 +171,7 @@ async function createOrder({ userId, addressId, paymentType }, traceContext, _lo
   }
 
   const { settings, lineItems, subtotal, gst_total, deliveryCharge, grand_total, freeDeliveryApplied } =
-    await _buildCartData(userId, addressId, traceContext);
+    await _buildCartData(userId, addressId, traceContext, { platform });
 
   if (paymentType === 'ONLINE') {
     const orderId = 'ORD' + Date.now();

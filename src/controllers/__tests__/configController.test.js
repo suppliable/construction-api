@@ -124,16 +124,22 @@ describe('getWarehouseStatus — platform exemption', () => {
     expect(computeWarehouseStatus).toHaveBeenCalledWith({}, expect.any(Date), null, 'ios');
   });
 
-  test('an applied exemption is logged, so leaving it on is visible', async () => {
+  test.each([
+    ['platformOpen', { isOpen: true, platformOpen: true }, 'store_open'],
+    ['scheduleExempt', { isOpen: true, scheduleExempt: true }, 'schedule_exempt'],
+  ])('an applied %s override is logged, so leaving it on is visible', async (_name, data, override) => {
     clientPlatform.mockReturnValue('ios');
-    computeWarehouseStatus.mockResolvedValue({ isOpen: true, scheduleExempt: true });
+    computeWarehouseStatus.mockResolvedValue(data);
     const req = reqWith({ 'x-client-platform': 'ios' });
 
     const res = mockRes();
     await getWarehouseStatus(req, res);
 
-    expect(req.log.info).toHaveBeenCalledWith({ platform: 'ios' }, 'warehouse.schedule_exempt');
-    expect(res.body).toEqual({ success: true, data: { isOpen: true, scheduleExempt: true } });
+    expect(req.log.info).toHaveBeenCalledWith(
+      { platform: 'ios', override }, 'warehouse.platform_override');
+    // The marker is passed through to the client, which is how the iOS team
+    // confirms the config is live rather than guessing from isOpen alone.
+    expect(res.body).toEqual({ success: true, data });
   });
 
   test('an ordinary open store logs nothing', async () => {
